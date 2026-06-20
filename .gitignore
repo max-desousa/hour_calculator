@@ -1,0 +1,4 @@
+adjustments.txt
+hours.csv
+zig-out/**/*
+.zig-cache/**/*
