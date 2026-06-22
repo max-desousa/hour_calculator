@@ -6,12 +6,18 @@ const LineEntry = struct {
     hours_received : u8,
 };
 
-const EPOCH_FOR_STARTING_POINT : i64 = 1767754800; //epoch time for starting point 2026/01/07.
+//User Configurable Values
+const TIME_ZONE_EPOCH_PADDING : u64 = 18000; //Accounting for local time relative to UTC.
+const EPOCH_FOR_STARTING_POINT : u64 = 1767754800; //epoch time for starting point 2026/01/07.
                                                    //used 3am to account for fluctuating daylight
                                                    //savings without having to program it. 
-const EPOCH_FOR_STARTING_POINT_MILIS : i64 = EPOCH_FOR_STARTING_POINT * 1_000;
+                                                   //THIS IS UTC TIME... NOT NECESSARILY YOUR TIME ZONE
+const PERIOD_FOR_ENTRIES : u8 = 6; //This is in days per hour allotment.
+const HOURS_PER_PERIOD : u8 = 6; //This is the number of hours that need to be
+                                 //allotted per period
+//END USER CONFIGURABLE VALUES
 
-const PERIOD_FOR_ENTRIES : u8 = 6; //This is in days
+
 
 const SECONDS_PER_DAY : u64 = 24 * 60 * 60;
 const MILIS_PER_DAY : u64 = SECONDS_PER_DAY * 1_000;
@@ -33,42 +39,64 @@ pub fn main(init: std.process.Init) !void {
         entries_for_output.deinit(init.gpa);
     }
 
-    try process_adjustments(
+    try read_adjustments_file(
         init.io,
         init.gpa,
         &entries_for_adjustments,
     );
 
-    for (entries_for_adjustments.items, 0..) |entry, i| {
-        std.debug.print("Adjustment #{d}\n", .{i});
-        std.debug.print("\tdate string = {s}\n", .{ entry.date_string });
-        std.debug.print("\thours received = {d}\n", .{ entry.hours_received });
-        std.debug.print("\thours owed = {d}\n", .{ entry.hours_owed });
-    }
-
-
-    try calculate_output_entries(
+    try generate_default_output_entries(
         init.io,
+        init.gpa,
+        &entries_for_output,
+    );
+
+    try apply_adjustments(
         init.gpa,
         &entries_for_output,
         &entries_for_adjustments,
     );
     
-    for (entries_for_output.items, 0..) |entry, i| {
-        std.debug.print("Adjustment #{d}\n", .{i});
-        std.debug.print("\tdate string = {s}\n", .{ entry.date_string });
-        std.debug.print("\thours received = {d}\n", .{ entry.hours_received });
-        std.debug.print("\thours owed = {d}\n", .{ entry.hours_owed });
-    }
+    try sort_output(&entries_for_output);
 
     try write_to_output_file(
         init.io,
-        init.gpa,
         &entries_for_output,
     );
 }
 
-fn process_adjustments(
+
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
+fn less_than_by_date(_ : void, a : LineEntry, b : LineEntry) bool {
+    return std.mem.order(u8, a.date_string, b.date_string) == .lt;
+}
+
+
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
+fn sort_output(output_entries : *std.ArrayList(LineEntry)) !void {
+    std.mem.sort(
+        LineEntry,
+        output_entries.items,
+        {},
+        less_than_by_date,
+    );
+}
+
+
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
+fn read_adjustments_file(
     io : std.Io,
     allocator : std.mem.Allocator,
     entries : *std.ArrayList(LineEntry),
@@ -126,15 +154,55 @@ fn process_adjustments(
 }
 
 
-fn calculate_output_entries(
-    io : std.Io,
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
+fn apply_adjustments(
     allocator : std.mem.Allocator,
     output_entries : *std.ArrayList(LineEntry),
     adjustment_entries : *std.ArrayList(LineEntry),
 ) !void {
-    _ = &adjustment_entries;
-    //var day_of_evaluation = EPOCH_FOR_STARTING_POINT;
-    var day_of_evaluation :u64 = 1767754800;
+    for (adjustment_entries.items) |adjustment_entry| {
+        var matched_index : ?usize = null;
+        for (output_entries.items, 0..) |output_entry, index| {
+            if (std.mem.eql(u8, adjustment_entry.date_string, output_entry.date_string)) {
+                matched_index = index;
+                break;
+            }
+        }
+
+        if (matched_index) |index| {
+            output_entries.items[index].hours_received += adjustment_entry.hours_received;
+        }
+        else {
+            const allcated_string = try allocator.dupe(u8, adjustment_entry.date_string);
+            errdefer allocator.free(allcated_string);
+            try output_entries.append(
+                allocator,
+                .{
+                    .date_string = allcated_string,
+                    .hours_received = adjustment_entry.hours_received,
+                    .hours_owed = adjustment_entry.hours_owed,
+                }
+            );
+        }
+    }
+}
+
+
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
+fn generate_default_output_entries(
+    io : std.Io,
+    allocator : std.mem.Allocator,
+    output_entries : *std.ArrayList(LineEntry),
+) !void {
+    var day_of_evaluation :u64 = EPOCH_FOR_STARTING_POINT + TIME_ZONE_EPOCH_PADDING;
     const today = std.Io.Clock.now(.real, io).toSeconds();
 
     while (day_of_evaluation < today) : (day_of_evaluation += (PERIOD_FOR_ENTRIES * SECONDS_PER_DAY)) {
@@ -144,10 +212,10 @@ fn calculate_output_entries(
         const month_and_day = year_and_day.calculateMonthDay();
         const year = year_and_day.year;
         const month = month_and_day.month.numeric();
-        const day = month_and_day.day_index;
+        const day = month_and_day.day_index + 1;
         const date_string = try std.fmt.allocPrint(
             allocator,
-            "{d}{d}{d}",
+            "{d:0>4}{d:0>2}{d:0>2}",
             .{year, month, day},
         );
         errdefer allocator.free(date_string);
@@ -164,9 +232,13 @@ fn calculate_output_entries(
 }
 
 
+//******************************************************************************
+//* Function:
+//*
+//* Description:
+//******************************************************************************
 fn write_to_output_file(
     io : std.Io,
-    allocator : std.mem.Allocator,
     output_entries : *std.ArrayList(LineEntry),
 ) !void {
     var output_file = std.Io.Dir.createFile(
@@ -187,6 +259,45 @@ fn write_to_output_file(
         }
     };
     defer output_file.close(io);
-    _ = &allocator;
-    _ = &output_entries;
+
+    var output_writer_buffer : [512]u8 = undefined;
+    var output_writer = output_file.writer(io, &output_writer_buffer);
+    defer output_writer.interface.flush() catch {};
+
+    try output_writer.interface.print("Date,Hours Owed,Hours Received\n", .{});
+    
+    //Getting Constants for printing later
+    const hours_per_day = @as(f64, HOURS_PER_PERIOD) / PERIOD_FOR_ENTRIES;
+    const hours_per_week = 7 * hours_per_day;
+    const hours_per_year = 52 * hours_per_week;
+
+    var cumulative_hours_owed : u16 = 0;
+    var cumulative_hours_received : u16 = 0;
+    for (output_entries.items) |entry| {
+        cumulative_hours_owed += entry.hours_owed;
+        cumulative_hours_received += entry.hours_received;
+    }
+    
+    const hours_missed = blk: {
+        if (cumulative_hours_received >= cumulative_hours_owed) {
+            break :blk 0;
+        }
+        else {
+            break :blk cumulative_hours_owed - cumulative_hours_received;
+        }
+    };
+    const days_missed = @as(f64, hours_missed) / 24;
+
+
+    for (output_entries.items, 1..) |entry, line_number| {
+        try output_writer.interface.print("{s},{d},{d}", .{ entry.date_string, entry.hours_owed, entry.hours_received });
+
+        switch (line_number) {
+            1 => try output_writer.interface.print(",,Hours per week,{d},,Hours Missed,{d}\n", .{ hours_per_week, hours_missed }),
+            2 => try output_writer.interface.print(",,Hours per Year,{d},,Days Missed,{d}\n", .{ hours_per_year, days_missed }),
+            3 => try output_writer.interface.print(",,Hours per Day,{d}\n", .{ hours_per_day }),
+            4 => try output_writer.interface.print(",,Days Missed,{d}\n", .{ days_missed }),
+            else => try output_writer.interface.print("\n", .{}),
+        }
+    }
 }
